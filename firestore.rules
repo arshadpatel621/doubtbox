@@ -1,0 +1,161 @@
+rules_version = '2';
+
+// DoubtBox Firestore security rules.
+//
+// Identity: every visitor signs in with Firebase Anonymous Auth, so
+// request.auth.uid is always available.
+//   * Teacher  = the uid that created the room (classes.teacherUid).
+//   * Student  = any signed-in uid that joined a room.
+//
+// The teacher uid is the teacher credential. It never appears in the
+// student invitation link/QR, so knowing a room link cannot give teacher
+// powers. There is no collection-wide public read or write.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function signedIn() {
+      return request.auth != null;
+    }
+    function isString(v, min, max) {
+      return v is string && v.size() >= min && v.size() <= max;
+    }
+    function isInt(v, min, max) {
+      return v is int && v >= min && v <= max;
+    }
+    function classExists(classId) {
+      return classId is string
+        && exists(/databases/$(database)/documents/classes/$(classId));
+    }
+    function classData(classId) {
+      return get(/databases/$(database)/documents/classes/$(classId)).data;
+    }
+    function isTeacherOf(classId) {
+      return signedIn()
+        && classExists(classId)
+        && classData(classId).teacherUid == request.auth.uid;
+    }
+    function isClassActive(classId) {
+      return signedIn()
+        && classExists(classId)
+        && classData(classId).expiresAt > request.time;
+    }
+    function onlyFields(allowed) {
+      return request.resource.data.keys().hasOnly(allowed);
+    }
+    function changedFields(allowed) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(allowed);
+    }
+
+    // ---------- classes (rooms) ----------
+    match /classes/{classId} {
+      // Only the signed-in creator can open a room, with the exact schema
+      // the app writes, and an existing room can never be overwritten.
+      allow create: if signedIn()
+        && request.resource.data.teacherUid == request.auth.uid
+        && !exists(/databases/$(database)/documents/classes/$(classId))
+        && onlyFields(['className', 'password', 'duration', 'startTime', 'endTime', 'expiresAt', 'teacherUid'])
+        && isString(request.resource.data.className, 1, 100)
+        && isString(request.resource.data.password, 1, 32)
+        && isInt(request.resource.data.duration, 1, 240)
+        && isInt(request.resource.data.startTime, 0, 9999999999999)
+        && isInt(request.resource.data.endTime, 1, 9999999999999)
+        && request.resource.data.endTime == request.resource.data.startTime
+             + request.resource.data.duration * 60000
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt > request.time;
+
+      // Students must be able to look up a room by its exact ID to join it.
+      // Listing every room is not needed by the app and stays blocked.
+      allow get: if signedIn();
+      allow list: if false;
+
+      // The only room update the app performs is the teacher asking for
+      // feedback. Nothing else (password, name, duration, owner) can change.
+      allow update: if isTeacherOf(classId)
+        && changedFields(['feedbackRequested', 'feedbackRequestedAt'])
+        && request.resource.data.feedbackRequested is bool
+        && request.resource.data.feedbackRequestedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // ---------- questions ----------
+    match /questions/{questionId} {
+      // A student may only create a new, private, unsolved question inside
+      // an active room, authored by themselves, with a server timestamp.
+      allow create: if isClassActive(request.resource.data.classId)
+        && request.resource.data.authorUid == request.auth.uid
+        && onlyFields(['classId', 'studentName', 'question', 'answer', 'solved', 'isPublic', 'timestamp', 'authorUid'])
+        && isString(request.resource.data.studentName, 1, 100)
+        && isString(request.resource.data.question, 1, 2000)
+        && request.resource.data.answer == ''
+        && request.resource.data.solved == false
+        && request.resource.data.isPublic == false
+        && request.resource.data.timestamp == request.time;
+
+      // The teacher sees every question; a student sees their own
+      // questions plus questions the teacher published to the class.
+      allow read: if isTeacherOf(resource.data.classId)
+        || resource.data.authorUid == request.auth.uid
+        || resource.data.isPublic == true;
+
+      // Teacher actions only: answer, mark solved, publish/hide.
+      allow update: if isTeacherOf(resource.data.classId)
+        && changedFields(['answer', 'solved', 'isPublic'])
+        && request.resource.data.answer is string
+        && request.resource.data.answer.size() <= 2000
+        && request.resource.data.solved is bool
+        && request.resource.data.isPublic is bool;
+
+      allow delete: if false;
+    }
+
+    // ---------- feedback ----------
+    match /feedback/{feedbackId} {
+      allow create: if signedIn()
+        && classExists(request.resource.data.classId)
+        && request.resource.data.authorUid == request.auth.uid
+        && onlyFields(['classId', 'studentName', 'usn', 'rating', 'comment', 'timestamp', 'authorUid'])
+        && isString(request.resource.data.studentName, 0, 100)
+        && isString(request.resource.data.usn, 1, 30)
+        && request.resource.data.rating is string
+        && request.resource.data.rating in ['1', '2', '3', '4', '5']
+        && request.resource.data.comment is string
+        && request.resource.data.comment.size() <= 2000
+        && request.resource.data.timestamp == request.time;
+
+      // Feedback contains personal data (USN): teacher only.
+      allow read: if isTeacherOf(resource.data.classId);
+      allow update, delete: if false;
+    }
+
+    // ---------- student presence ----------
+    match /students/{studentId} {
+      allow create: if signedIn()
+        && classExists(request.resource.data.classId)
+        && request.resource.data.studentUid == request.auth.uid
+        && onlyFields(['classId', 'studentName', 'lastSeen', 'studentUid'])
+        && isString(request.resource.data.studentName, 1, 100)
+        && request.resource.data.lastSeen == request.time;
+
+      allow update: if signedIn()
+        && request.resource.data.studentUid == request.auth.uid
+        && changedFields(['lastSeen'])
+        && request.resource.data.classId == resource.data.classId
+        && request.resource.data.studentName == resource.data.studentName
+        && request.resource.data.lastSeen == request.time;
+
+      allow read: if isTeacherOf(resource.data.classId)
+        || resource.data.studentUid == request.auth.uid;
+
+      allow delete: if false;
+    }
+
+    // Everything else is closed.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

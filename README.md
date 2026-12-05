@@ -21,7 +21,7 @@
 * **Live Dashboard**: Monitor incoming doubts in real-time without refreshing the page.
 * **Quick Sharing**: Instantly share the class via an auto-generated QR Code, "Copy Link" button, or direct WhatsApp integration.
 * **Class Management**: Mark questions as "Solved" to automatically update students' screens. Type direct answers to questions.
-* **Auto-Expiration**: Classes expire automatically after the set duration for security.
+* **Auto-Expiration**: Classes stop accepting new doubts when the timer ends, and expired rooms are cleaned up automatically.
 
 ### 🎓 For Students
 * **Frictionless Entry**: Scan the teacher's QR code or click an invite link to auto-join the class without creating an account.
@@ -33,8 +33,34 @@
 ## 🛠️ Tech Stack
 
 * **Frontend**: HTML5, CSS3 (Modern Glassmorphism UI), Vanilla JavaScript.
-* **Backend**: Firebase Firestore (Real-time NoSQL Database).
+* **Backend**: Firebase Firestore (Real-time NoSQL Database) + Firebase Anonymous Auth.
 * **Hosting**: Firebase Hosting with GitHub Actions (CI/CD Automated Deployments).
+
+---
+
+## 🔥 Firebase Setup (required)
+
+Every visitor is signed in anonymously (no login page), and Firestore rules use that
+identity: a room belongs to the teacher session (browser) that created it.
+
+1. Firebase Console → **Authentication → Sign-in method → enable Anonymous**.
+2. Install the CLI and deploy the rules **before** the hosting files:
+   ```bash
+   npm i -g firebase-tools
+   firebase login
+   firebase deploy --only firestore:rules
+   firebase deploy --only hosting
+   ```
+3. Optional: automatic cleanup of expired rooms (requires the **Blaze** plan):
+   ```bash
+   cd functions
+   npm install
+   firebase deploy --only functions
+   ```
+
+**Teacher sessions:** teacher powers belong to the anonymous session that created the
+room. Reopening the dashboard works in the same browser; another device cannot claim
+teacher powers (that needs a Cloud Function to verify the password server-side).
 
 ---
 

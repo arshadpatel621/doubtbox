@@ -15,6 +15,48 @@ firebase.initializeApp({
 });
 var db = firebase.firestore();
 
+// ===== AUTHENTICATION =====
+// Every visitor gets a Firebase Anonymous Auth session (no login pages).
+// The uid is the identity used by Firestore rules: it owns a room as the
+// teacher, and owns the questions / feedback / presence it writes.
+var authReady = null;
+
+function currentUid() {
+  return firebase.auth().currentUser ? firebase.auth().currentUser.uid : "";
+}
+
+function ensureAuth() {
+  if (!authReady) {
+    authReady = new Promise(function (resolve, reject) {
+      var unsubscribe = firebase.auth().onAuthStateChanged(function (user) {
+        unsubscribe();
+        if (user) { resolve(user); return; }
+        firebase.auth().signInAnonymously().then(function (cred) {
+          resolve(cred.user);
+        }).catch(function (err) {
+          authReady = null; // allow a retry later
+          console.error("Anonymous sign-in failed:", err);
+          var msg = "Sign-in failed. ";
+          if (err && (err.code === "auth/operation-not-allowed" || err.code === "auth/configuration-not-found" || err.code === "auth/admin-restricted-operation")) {
+            msg += "Enable the Anonymous provider in Firebase Console > Authentication.";
+          } else {
+            msg += "Check your connection and try again.";
+          }
+          toast(msg, "error");
+          reject(err);
+        });
+      });
+    });
+  }
+  return authReady;
+}
+
+function requireAuth(action) {
+  ensureAuth().then(function () {
+    action();
+  }).catch(function () { /* ensureAuth already showed the error */ });
+}
+
 // ===== DOM HELPERS =====
 function $(id) { return document.getElementById(id); }
 
@@ -48,6 +90,8 @@ var presenceInterval = null;
 var userRole = ""; // "teacher" or "student"
 var currentQuestionFilter = "all"; // "all", "pending", "solved"
 var currentFeedbackFilter = "all"; // "all", "positive", "negative"
+var questionsLoaded = false;
+var feedbackLoaded = false;
 
 // Debounced renderers
 var debouncedRenderQuestions = debounce(renderQuestions, 100);
@@ -67,10 +111,26 @@ function toast(msg, type) {
   }, 3000);
 }
 
+// Wraps the error callback of an onSnapshot listener so realtime failures
+// are never silent (they used to be for every listener except class status).
+function listenerError(label) {
+  return function (error) {
+    console.error(label + " listener error:", error);
+    var code = error && error.code;
+    if (code === "permission-denied") {
+      toast("Permission denied while loading " + label + ". Check Firestore rules.", "error");
+    } else if (code === "unavailable") {
+      toast("Connection lost while loading " + label + ". It will retry automatically.", "error");
+    } else {
+      toast("Failed to load " + label + ".", "error");
+    }
+  };
+}
+
 // ===== NAVIGATION =====
 function showScreen(id, skipHistory) {
   // Stop QR scanner if leaving student join
-  if (scannerRunning && id !== "studentJoin") {
+  if ((scannerRunning || scannerStarting) && id !== "studentJoin") {
     stopScanner();
   }
   for (var i = 0; i < SCREENS.length; i++) {
@@ -130,6 +190,10 @@ function getShareUrl() {
 }
 
 // ===== TEACHER: CREATE CLASS =====
+function generateRoomId() {
+  return Math.random().toString(36).substring(2, 7).toUpperCase();
+}
+
 function createClass() {
   var name = $("className").value.trim();
   var password = $("classPassword").value.trim();
@@ -146,54 +210,82 @@ function createClass() {
   if (!password) { toast("Set a password for students", "error"); return; }
   if (!duration || duration <= 0) { toast("Enter a valid duration", "error"); return; }
 
-  currentClassId = Math.random().toString(36).substring(2, 7).toUpperCase();
-  currentPassword = password.toUpperCase();
+  var uid = currentUid();
+  if (!uid) { toast("Sign-in is not ready yet. Please try again.", "error"); return; }
+
+  var btn = $("generateRoomBtn");
+  if (btn.disabled) return;
+  var originalLabel = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Creating room...";
+
   var startTime = Date.now();
   var endTime = startTime + duration * 60000;
-  endTimeGlobal = endTime;
+  var roomId = generateRoomId();
+  var roomPassword = password.toUpperCase();
+  var classRef = db.collection("classes").doc(roomId);
 
-  db.collection("classes").doc(currentClassId).set({
-    className: name,
-    password: currentPassword,
-    duration: duration,
-    startTime: startTime,
-    endTime: endTime
+  // Never overwrite an existing room: IDs are short, collisions are possible.
+  classRef.get().then(function (doc) {
+    if (doc.exists) {
+      roomId = generateRoomId();
+      classRef = db.collection("classes").doc(roomId);
+    }
+    return classRef.set({
+      className: name,
+      password: roomPassword,
+      duration: duration,
+      startTime: startTime,
+      endTime: endTime,
+      expiresAt: new Date(endTime),
+      teacherUid: uid
+    });
   }).then(function () {
+    // Only open the dashboard once the room really exists in Firestore.
+    currentClassId = roomId;
+    currentPassword = roomPassword;
+    endTimeGlobal = endTime;
+
+    $("dashClassName").textContent = name;
+    $("displayClassId").textContent = currentClassId;
+    $("displayPassword").textContent = currentPassword;
+
+    showScreen("teacherDashboard");
+
+    // QR Code
+    var qrData = getShareUrl();
+    QRCode.toCanvas($("qrCanvas"), qrData, { width: 180, margin: 1 }, function (err) {
+      if (err) console.error("QR Error:", err);
+    });
+
+    startTimer();
+    listenQuestions();
+    listenFeedback();
+    listenLiveStudents();
+    listenClassStatus();
+
+    userRole = "teacher";
+    saveState();
     toast("Room created successfully!");
-  }).catch(function () {
-    toast("Failed to create room", "error");
+  }).catch(function (err) {
+    console.error("Create room failed:", err);
+    if (err && err.code === "permission-denied") {
+      toast("Permission denied creating the room. Check Firestore rules.", "error");
+    } else if (err && err.code === "unavailable") {
+      toast("You appear to be offline. Try again when connected.", "error");
+    } else {
+      toast("Failed to create room. Try again.", "error");
+    }
+  }).then(function () {
+    btn.disabled = false;
+    btn.textContent = originalLabel;
   });
-
-  // Show dashboard
-  $("dashClassName").textContent = name;
-  $("displayClassId").textContent = currentClassId;
-  $("displayPassword").textContent = currentPassword;
-
-  showScreen("teacherDashboard");
-
-  // QR Code
-  var qrData = getShareUrl();
-  QRCode.toCanvas($("qrCanvas"), qrData, { width: 180, margin: 1 }, function (err) {
-    if (err) console.error("QR Error:", err);
-  });
-
-  startTimer();
-  listenQuestions();
-  listenFeedback();
-  listenLiveStudents();
-  listenClassStatus();
-
-  // Save state
-
-  // Save state
-  userRole = "teacher";
-  saveState();
 }
 
 // ===== TEACHER: RE-JOIN CLASS =====
 function rejoinClassTeacher() {
   var id = $("rejoinClassId").value.trim().toUpperCase();
-  var pass = $("rejoinPassword").value.trim();
+  var pass = $("rejoinPassword").value.trim().toUpperCase();
 
   if (!id) { toast("Enter the class ID", "error"); return; }
   if (!pass) { toast("Enter the password", "error"); return; }
@@ -203,6 +295,11 @@ function rejoinClassTeacher() {
     
     var d = doc.data();
     if (d.password !== pass) { toast("Wrong password", "error"); return; }
+    // Teacher powers belong to the browser session that created the room.
+    if (d.teacherUid !== currentUid()) {
+      toast("This room belongs to another teacher session. Open it in the browser that created it.", "error");
+      return;
+    }
 
     // Restore state
     currentClassId = id;
@@ -310,11 +407,13 @@ function switchDashboardTab(tab) {
 function listenQuestions() {
   if (questionsUnsubscribe) questionsUnsubscribe();
   allQuestions = []; // Clear cache
+  questionsLoaded = false;
   renderQuestions(); // Clear DOM
 
   questionsUnsubscribe = db.collection("questions")
     .where("classId", "==", currentClassId)
     .onSnapshot(function (snapshot) {
+      questionsLoaded = true;
       snapshot.docChanges().forEach(function(change) {
         var docId = change.doc.id;
         var data = change.doc.data();
@@ -333,7 +432,7 @@ function listenQuestions() {
       });
 
       debouncedRenderQuestions();
-    });
+    }, listenerError("questions"));
 }
 
 function renderQuestions() {
@@ -346,6 +445,11 @@ function renderQuestions() {
   $("statPending").textContent = pending;
 
   var container = $("questionsContainer");
+
+  if (!questionsLoaded) {
+    container.innerHTML = '<div class="empty-state"><div class="empty-icon">⏳</div><p>Loading questions...</p></div>';
+    return;
+  }
   
   // Filter
   var filtered = allQuestions.filter(function(q) {
@@ -532,11 +636,13 @@ function setFeedbackFilter(filter) {
 function listenFeedback() {
   if (feedbackUnsubscribe) feedbackUnsubscribe();
   allFeedback = []; // Clear cache
+  feedbackLoaded = false;
   renderFeedback(); // Clear DOM
 
   feedbackUnsubscribe = db.collection("feedback")
     .where("classId", "==", currentClassId)
     .onSnapshot(function(snapshot) {
+      feedbackLoaded = true;
       snapshot.docChanges().forEach(function(change) {
         var docId = change.doc.id;
         var data = change.doc.data();
@@ -548,11 +654,16 @@ function listenFeedback() {
         else if (change.type === "removed") allFeedback = allFeedback.filter(f => f.id !== docId);
       });
       renderFeedback();
-    });
+    }, listenerError("feedback"));
 }
 
 function renderFeedback() {
   var container = $("feedbackContainer");
+
+  if (!feedbackLoaded) {
+    container.innerHTML = '<div class="empty-state"><div class="empty-icon">⏳</div><p>Loading feedback...</p></div>';
+    return;
+  }
 
   if (allFeedback.length === 0) {
     container.innerHTML = '<div class="empty-state"><div class="empty-icon">📝</div><p>No feedback received yet.</p></div>';
@@ -666,7 +777,7 @@ function listenLiveStudents() {
       });
       
       $("statLive").textContent = liveCount;
-    });
+    }, listenerError("live students"));
 }
 
 function exportFeedbackToCSV() {
@@ -790,18 +901,29 @@ function joinClass(e) {
   if (!id) { toast("Enter the class ID", "error"); return; }
   if (!pass) { toast("Enter the password", "error"); return; }
 
+  var btn = $("joinForm").querySelector("button[type=submit]");
+  if (btn && btn.disabled) return;
+  var originalLabel = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "Joining..."; }
+
   db.collection("classes").doc(id).get().then(function (doc) {
     if (!doc.exists) { toast("Invalid Class ID", "error"); return; }
 
     var d = doc.data();
     if (d.password !== pass) { toast("Wrong password", "error"); return; }
+    if (d.endTime && Date.now() > d.endTime) {
+      toast("This class has already ended.", "error");
+      return;
+    }
 
     currentClassId = id;
+    currentPassword = pass;
+    endTimeGlobal = d.endTime || 0;
     $("studentClassLabel").textContent = 'Joined "' + d.className + '" as ' + name;
     $("feedbackName").value = name; // Pre-fill feedback name
     showScreen("studentChat");
     toast("Welcome to " + d.className + "!");
-    
+
     // Save state
     userRole = "student";
     saveState();
@@ -809,8 +931,17 @@ function joinClass(e) {
     listenStudentQuestions();
     listenClassStatus();
     startPresence();
-  }).catch(function () {
-    toast("Connection error. Try again.", "error");
+  }).catch(function (err) {
+    console.error("Join failed:", err);
+    if (err && err.code === "permission-denied") {
+      toast("Permission denied. Firestore rules are blocking room access.", "error");
+    } else if (err && err.code === "unavailable") {
+      toast("You appear to be offline. Try again when connected.", "error");
+    } else {
+      toast("Connection error. Try again.", "error");
+    }
+  }).then(function () {
+    if (btn) { btn.disabled = false; btn.textContent = originalLabel; }
   });
 }
 
@@ -819,6 +950,10 @@ function sendQuestion() {
   var q = $("questionInput").value.trim();
   var name = $("joinName").value.trim();
   if (!q) { toast("Type a question first", "error"); return; }
+  if (endTimeGlobal && Date.now() > endTimeGlobal) {
+    toast("This class has ended. You can't send new doubts.", "error");
+    return;
+  }
 
   db.collection("questions").add({
     classId: currentClassId,
@@ -827,12 +962,18 @@ function sendQuestion() {
     answer: "",
     solved: false,
     isPublic: false,
-    timestamp: new Date()
+    timestamp: firebase.firestore.FieldValue.serverTimestamp(),
+    authorUid: currentUid()
   }).then(function () {
     toast("Question sent privately to the teacher!");
     $("questionInput").value = "";
-  }).catch(function () {
-    toast("Failed to send question", "error");
+  }).catch(function (err) {
+    console.error("Send question failed:", err);
+    if (err && err.code === "permission-denied") {
+      toast("Permission denied sending the question. Check Firestore rules.", "error");
+    } else {
+      toast("Failed to send question", "error");
+    }
   });
 }
 
@@ -847,7 +988,7 @@ function listenStudentQuestions() {
   
   studentQuestionsCache = []; // Clear cache
   renderStudentQuestions(); // Clear DOM
-  var currentStudentName = $("joinName").value.trim();
+  var myUid = currentUid();
 
   // Helper to handle snapshot updates from both listeners
   function handleSnapshot(snapshot) {
@@ -873,19 +1014,19 @@ function listenStudentQuestions() {
   // Listener 1: My own questions (even if private)
   studentPrivateUnsubscribe = db.collection("questions")
     .where("classId", "==", currentClassId)
-    .where("studentName", "==", currentStudentName)
-    .onSnapshot(handleSnapshot);
+    .where("authorUid", "==", myUid)
+    .onSnapshot(handleSnapshot, listenerError("your questions"));
 
   // Listener 2: Public questions from anyone
   studentPublicUnsubscribe = db.collection("questions")
     .where("classId", "==", currentClassId)
     .where("isPublic", "==", true)
-    .onSnapshot(handleSnapshot);
+    .onSnapshot(handleSnapshot, listenerError("class questions"));
 }
 
 function renderStudentQuestions() {
   var container = $("studentResponses");
-  var currentStudentName = $("joinName").value.trim();
+  var myUid = currentUid();
 
   if (studentQuestionsCache.length === 0) {
     container.innerHTML =
@@ -939,7 +1080,7 @@ function renderStudentQuestions() {
       card.appendChild(header);
     }
 
-    var isMine = (d.studentName === currentStudentName);
+    var isMine = (d.authorUid === myUid);
     var question = header.querySelector(".sq-question");
     if (!question) {
       question = document.createElement("div");
@@ -996,8 +1137,12 @@ function listenClassStatus() {
 
   classUnsubscribe = db.collection("classes").doc(currentClassId)
     .onSnapshot(function(doc) {
-      if (!doc.exists) return;
+      if (!doc.exists) {
+        toast("This room no longer exists.", "error");
+        return;
+      }
       var d = doc.data();
+      if (d.endTime) endTimeGlobal = d.endTime;
       if (d.feedbackRequested) {
         if (userRole === "student") {
           $("studentGiveFeedbackBtn").classList.remove("hidden");
@@ -1020,6 +1165,11 @@ function listenClassStatus() {
       }
     }, function(error) {
       console.error("Status Listener Error:", error);
+      if (error && error.code === "permission-denied") {
+        toast("Permission denied reading the room status. Check Firestore rules.", "error");
+      } else {
+        toast("Lost connection to the room status. It will retry automatically.", "error");
+      }
     });
 }
 
@@ -1030,6 +1180,10 @@ function submitFeedback() {
   var name = $("feedbackName").value;
 
   if (!usn) { toast("Please enter your USN", "error"); return; }
+  if (["1", "2", "3", "4", "5"].indexOf(String(rating)) === -1) {
+    toast("Choose a valid rating", "error");
+    return;
+  }
 
   db.collection("feedback").add({
     classId: currentClassId,
@@ -1037,7 +1191,8 @@ function submitFeedback() {
     usn: usn,
     rating: rating,
     comment: comment,
-    timestamp: firebase.firestore.FieldValue.serverTimestamp()
+    timestamp: firebase.firestore.FieldValue.serverTimestamp(),
+    authorUid: currentUid()
   }).then(function() {
     $("studentFeedback").querySelector(".glass-card").classList.add("hidden");
     $("feedbackThanks").classList.remove("hidden");
@@ -1045,7 +1200,11 @@ function submitFeedback() {
     if (presenceInterval) clearInterval(presenceInterval);
   }).catch(function(err) {
     console.error(err);
-    toast("Failed to submit feedback", "error");
+    if (err && err.code === "permission-denied") {
+      toast("Permission denied submitting feedback. Check Firestore rules.", "error");
+    } else {
+      toast("Failed to submit feedback", "error");
+    }
   });
 }
 
@@ -1053,14 +1212,25 @@ function startPresence() {
   if (presenceInterval) clearInterval(presenceInterval);
   
   var name = $("joinName").value.trim();
-  var studentDocId = currentClassId + "_" + name.replace(/\s+/g, "_");
+  var uid = currentUid();
+  if (!uid) return;
+  // Keyed by uid, so two students with the same name don't overwrite each other.
+  var studentDocId = currentClassId + "_" + uid;
 
   function update() {
     db.collection("students").doc(studentDocId).set({
       classId: currentClassId,
       studentName: name,
-      lastSeen: firebase.firestore.FieldValue.serverTimestamp()
-    }, { merge: true });
+      lastSeen: firebase.firestore.FieldValue.serverTimestamp(),
+      studentUid: uid
+    }, { merge: true }).catch(function (err) {
+      console.error("Presence update failed:", err);
+      // Stop retrying if the rules reject the write.
+      if (err && err.code === "permission-denied" && presenceInterval) {
+        clearInterval(presenceInterval);
+        presenceInterval = null;
+      }
+    });
   }
 
   update(); // Immediate update
@@ -1077,8 +1247,28 @@ function setQuickFeedback(text) {
 }
 
 // ===== QR SCANNER =====
+var scannerStarting = false;
+
+function scannerErrorHint(err) {
+  var name = (err && err.name) || "";
+  var message = (err && err.message) || String(err || "");
+  if (name === "NotAllowedError" || /permission|denied/i.test(message)) {
+    return "Camera permission denied. Allow camera access for this site in your browser settings, then try again.";
+  }
+  if (name === "NotFoundError" || /no camera|not found/i.test(message)) {
+    return "No camera found on this device. Join manually with the Class ID instead.";
+  }
+  if (name === "NotReadableError" || /in use|not readable/i.test(message)) {
+    return "Camera is busy in another app. Close it and try again.";
+  }
+  if (name === "OverconstrainedError" || /overconstrained/i.test(name + message)) {
+    return "This camera could not be started. Try again or join manually.";
+  }
+  return "Could not start camera: " + (message || "unknown error");
+}
+
 function toggleScanner() {
-  if (scannerRunning) {
+  if (scannerRunning || scannerStarting) {
     stopScanner();
     return;
   }
@@ -1086,45 +1276,87 @@ function toggleScanner() {
   var container = $("qrScannerContainer");
   var btn = $("scanToggleBtn");
 
+  if (typeof Html5Qrcode === "undefined") {
+    toast("QR scanner library did not load. Check your internet connection and refresh.", "error");
+    return;
+  }
+  if (!window.isSecureContext) {
+    toast("Camera needs HTTPS (or localhost). Open the site via https://", "error");
+    return;
+  }
+
   container.classList.remove("hidden");
-  btn.textContent = "Close Scanner";
+  btn.textContent = "Stop Scanner";
+  scannerStarting = true;
 
-  html5QrCode = new Html5Qrcode("qrReader");
-  html5QrCode.start(
-    { facingMode: "environment" },
-    { fps: 10, qrbox: { width: 250, height: 250 } },
-    function (decodedText) {
-      handleScannedQR(decodedText);
-      stopScanner();
-    },
-    function () { /* ignore scan errors */ }
-  ).catch(function () {
-    toast("Camera access denied or not available", "error");
+  var instance = new Html5Qrcode("qrReader");
+  html5QrCode = instance;
+
+  // Scale the scan box to the camera feed so small/low-res cameras don't fail.
+  var config = {
+    fps: 10,
+    qrbox: function (viewfinderWidth, viewfinderHeight) {
+      var minEdge = Math.min(viewfinderWidth, viewfinderHeight);
+      var size = Math.max(150, Math.floor(minEdge * 0.7));
+      return { width: size, height: size };
+    }
+  };
+
+  function onSuccess(decodedText) {
+    handleScannedQR(decodedText);
     stopScanner();
-  });
+  }
+  function onFailure() { /* ignore per-frame scan misses */ }
+  function onStarted() {
+    scannerStarting = false;
+    scannerRunning = true;
+    btn.textContent = "Stop Scanner";
+  }
 
-  scannerRunning = true;
+  instance.start({ facingMode: "environment" }, config, onSuccess, onFailure)
+    .then(onStarted)
+    .catch(function (err) {
+      // Laptops and some phones only have a front camera: retry with it.
+      console.warn("Back camera failed, retrying with front camera:", err);
+      try { instance.clear(); } catch (e) { /* ignore */ }
+      instance.start({ facingMode: "user" }, config, onSuccess, onFailure)
+        .then(onStarted)
+        .catch(function (err2) {
+          console.error("QR scanner failed:", err2);
+          toast(scannerErrorHint(err2), "error");
+          stopScanner();
+        });
+    });
 }
 
 function stopScanner() {
   var container = $("qrScannerContainer");
   var btn = $("scanToggleBtn");
 
-  if (html5QrCode) {
-    html5QrCode.stop().then(function () {
-      html5QrCode.clear();
-    }).catch(function () { /* ignore */ });
-  }
+  var instance = html5QrCode;
+  html5QrCode = null;
+  scannerRunning = false;
+  scannerStarting = false;
 
   container.classList.add("hidden");
   btn.textContent = "Open Scanner";
-  scannerRunning = false;
+
+  if (instance) {
+    instance.stop().then(function () {
+      instance.clear();
+    }).catch(function () {
+      try { instance.clear(); } catch (e) { /* ignore */ }
+    });
+  }
 }
 
 function handleScannedQR(text) {
+  var raw = (text || "").trim();
+  if (!raw) return;
+
   // Try to parse as a URL with ?class=...&pass=...
   try {
-    var url = new URL(text);
+    var url = new URL(raw);
     var classId = url.searchParams.get("class");
     var pass = url.searchParams.get("pass");
     if (classId) {
@@ -1133,13 +1365,15 @@ function handleScannedQR(text) {
       toast("QR scanned! Enter your name and join.", "success");
       return;
     }
+    toast("This QR code is not a DoubtBox invite link.", "error");
+    return;
   } catch (e) {
-    // Not a URL — try other formats
+    // Not a URL - try other formats
   }
 
   // Try CLASS:XXXXX | PASS:YYYYYY format (for local/file usage)
-  var classMatch = text.match(/CLASS:\s*([A-Z0-9]+)/i);
-  var passMatch = text.match(/PASS:\s*([A-Z0-9]+)/i);
+  var classMatch = raw.match(/CLASS:\s*([A-Z0-9]+)/i);
+  var passMatch = raw.match(/PASS:\s*([A-Z0-9]+)/i);
   if (classMatch) {
     $("joinId").value = classMatch[1].toUpperCase();
     if (passMatch) $("joinPassword").value = passMatch[1];
@@ -1148,7 +1382,7 @@ function handleScannedQR(text) {
   }
 
   // Fallback: treat the whole text as class ID
-  $("joinId").value = text.toUpperCase();
+  $("joinId").value = raw.toUpperCase();
   toast("QR scanned! Enter password and your name.", "success");
 }
 
@@ -1168,10 +1402,10 @@ document.addEventListener("DOMContentLoaded", function () {
 
   // Teacher: create class
   var genBtn = $("generateRoomBtn");
-  if (genBtn) genBtn.addEventListener("click", createClass);
+  if (genBtn) genBtn.addEventListener("click", function () { requireAuth(createClass); });
 
   var rejoinBtn = $("rejoinRoomBtn");
-  if (rejoinBtn) rejoinBtn.addEventListener("click", rejoinClassTeacher);
+  if (rejoinBtn) rejoinBtn.addEventListener("click", function () { requireAuth(rejoinClassTeacher); });
 
   // Teacher: share buttons
   $("copyIdBtn").addEventListener("click", copyId);
@@ -1180,7 +1414,10 @@ document.addEventListener("DOMContentLoaded", function () {
   $("whatsappBtn").addEventListener("click", shareWhatsApp);
 
   // Student: join form
-  $("joinForm").addEventListener("submit", joinClass);
+  $("joinForm").addEventListener("submit", function (e) {
+    e.preventDefault();
+    requireAuth(function () { joinClass(e); });
+  });
 
   // Student: QR scanner toggle
   $("scanToggleBtn").addEventListener("click", toggleScanner);
@@ -1203,6 +1440,9 @@ document.addEventListener("DOMContentLoaded", function () {
 
   // Student: feedback button toggle
   $("studentGiveFeedbackBtn").addEventListener("click", function() {
+    var card = $("studentFeedback").querySelector(".glass-card");
+    if (card) card.classList.remove("hidden");
+    $("feedbackThanks").classList.add("hidden");
     showScreen("studentFeedback");
   });
 
@@ -1236,8 +1476,8 @@ document.addEventListener("DOMContentLoaded", function () {
     }
   };
 
-  // State Persistence: Try to auto-rejoin
-  tryRestoreState();
+  // State Persistence: sign in first, then try to auto-rejoin.
+  ensureAuth().then(tryRestoreState).catch(function () { /* error already shown */ });
 });
 
 // ===== STATE PERSISTENCE =====
@@ -1266,9 +1506,12 @@ function tryRestoreState() {
       // We don't auto-rejoin teacher because it's safer to ask for password again 
       // but we fill the fields.
     } else if (s.role === "student") {
+      // An invite link that was just opened takes priority over the old session.
+      var invite = new URLSearchParams(location.search).get("class");
+      $("joinName").value = s.name || "";
+      if (invite) return;
       $("joinId").value = s.classId;
       $("joinPassword").value = s.password;
-      $("joinName").value = s.name;
       // Auto-join student if name is present
       if (s.name && s.classId && s.password) {
         joinClass();
