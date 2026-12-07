@@ -11,7 +11,7 @@
     ],
     "headers": [
       {
-        "source": "/og-image.png",
+        "source": "/public/og-image.png",
         "headers": [
           { "key": "Content-Type", "value": "image/png" },
           { "key": "Cache-Control", "value": "public, max-age=86400" }
