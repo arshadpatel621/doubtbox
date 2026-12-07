@@ -5,8 +5,18 @@
       "firebase.json",
       "firestore.rules",
       "functions/**",
+      "generate-og-image.py",
       "**/.*",
       "**/node_modules/**"
+    ],
+    "headers": [
+      {
+        "source": "/og-image.png",
+        "headers": [
+          { "key": "Content-Type", "value": "image/png" },
+          { "key": "Cache-Control", "value": "public, max-age=86400" }
+        ]
+      }
     ]
   },
   "firestore": {
