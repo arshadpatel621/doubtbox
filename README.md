@@ -89,13 +89,14 @@ answers, marks doubts solved, and collects feedback from a live dashboard.
 | Tool | Needed for | Get it |
 | --- | --- | --- |
 | **Git** | Cloning the repo | [git-scm.com](https://git-scm.com/downloads) |
-| **Node.js 18+** (20 recommended) | `npx` local server & Firebase CLI | [nodejs.org](https://nodejs.org) |
+| **Node.js 18+** (20 recommended) | `npm run start` local server & Firebase CLI | [nodejs.org](https://nodejs.org) |
 | **Firebase CLI** | Deploying your own project (or use `npx` form below) | `npm i -g firebase-tools` |
 | **Python 3 + Pillow** | *(Optional)* regenerating the social preview image | `pip install Pillow` |
 | A modern browser | Running the app (Chrome/Edge/Firefox/Safari) | — |
 
-> No `npm install` is needed for the website itself — it is plain HTML/CSS/JS
-> served as static files. `npm install` is only for the optional Cloud Functions.
+> The website itself has **no build step and no framework dependencies** — it
+> is plain HTML/CSS/JS served as static files. `npm install` only installs the
+> local dev server (`http-server`); production is served by Firebase Hosting.
 
 ## Quick Start
 
@@ -108,12 +109,13 @@ talks to the same backend immediately:
 git clone https://github.com/arshadpatel621/doubtbox.git
 cd doubtbox
 
-# 2. Serve the folder over http (pick any one)
-npx http-server -p 8080          # Node / npx
-# python -m http.server 8080     # Python alternative
-# (or use VS Code "Live Server" extension)
+# 2. Install dependencies (one time — installs the local http-server)
+npm install
 
-# 3. Open in your browser
+# 3. Start the app
+npm run start
+
+# 4. Open in your browser
 # http://localhost:8080
 ```
 
@@ -129,7 +131,8 @@ shown code (or scan its QR code) → ask a doubt and watch it appear live.
 
 | Method | Command | Notes |
 | --- | --- | --- |
-| Node (recommended) | `npx http-server -p 8080` | Cross-platform, no install |
+| **npm (standard)** | `npm install` (once), then `npm run start` | Serves the project root at `http://localhost:8080` via `http-server` (declared in `package.json` — no global install needed) |
+| npx (no install) | `npx http-server -p 8080` | Downloads `http-server` on the fly |
 | Python | `python -m http.server 8080` | Built-in on Windows/macOS/Linux (`python3` on some systems) |
 | VS Code | Live Server extension → *Open with Live Server* | Right-click `index.html` |
 
@@ -250,6 +253,8 @@ doubtbox/
 ├── public/
 │   └── og-image.png        # 1200×630 social link preview image
 ├── generate-og-image.py    # Regenerates public/og-image.png
+├── package.json            # npm scripts ("start": http-server . -p 8080) + http-server dep
+├── package-lock.json       # Locked dependency versions (commit this)
 ├── firebase.json           # Hosting (incl. og-image headers), Firestore, Functions config
 ├── firestore.rules         # Security rules — anonymous-auth identity model
 ├── .firebaserc             # Default Firebase project
@@ -291,7 +296,7 @@ that identity:
 | QR scanner won't open / black camera | Serve over `https://` or `http://localhost` (not `file://`) and allow camera permission |
 | Page loads but data never appears | Check you're using the project's config in `app.js` and that Firestore exists in the project |
 | Stale JS/CSS while developing | Hard-refresh, or run `npx http-server -p 8080 -c-1` |
-| `EADDRINUSE` port error | Use another port, e.g. `-p 8081` |
+| `EADDRINUSE` port error (8080 taken) | Stop the other process, or run `npx http-server -p 8081` instead of `npm run start` |
 | Social preview didn't update | Deploy hosting, then re-scrape (Sharing Debugger / Post Inspector) or share the new URL |
 | Teacher dashboard lost on another device | Expected — teacher powers belong to the creating browser session; use *Re-join Dashboard* on the same browser |
 

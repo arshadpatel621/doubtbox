@@ -1,0 +1,12 @@
+{
+  "name": "doubtbox",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DoubtBox — anonymous real-time classroom Q&A. Static frontend (HTML/CSS/JS) with a Firebase backend.",
+  "scripts": {
+    "start": "http-server . -p 8080"
+  },
+  "dependencies": {
+    "http-server": "^14.1.1"
+  }
+}
